@@ -628,6 +628,7 @@ async fn run_oneshot(
         hooks: hooks.clone(),
         purpose: crate::provider::RequestPurpose::MainTurn,
         steer: None,
+        volatile: Vec::new(),
     };
     let cancel = CancelToken::new();
     // 目标模式：目标正文就是这条 prompt；目标段挂到系统提示末尾（见 `goal::system_segment`）。
@@ -1068,6 +1069,7 @@ async fn run_tui(
             hooks: agent_hooks.clone(),
             purpose: crate::provider::RequestPurpose::MainTurn,
             steer: Some(agent_steer.clone()),
+            volatile: Vec::new(),
         };
         // 目标段是系统提示的**最后一段**，每轮现接（见 `goal::system_segment`）。
         // 基段留着不动，否则目标一改、下一轮再拼就把上一段也拼进去了。
@@ -1230,6 +1232,7 @@ async fn run_tui(
                         purpose: crate::provider::RequestPurpose::MainTurn,
                         // 侧边会话只听这一问；主对话的插话队列不归它。
                         steer: None,
+                        volatile: Vec::new(),
                     };
                     sink.emit(crate::agent::UiEvent::Divider("侧边聊天".into()));
                     let _ = run_turn(

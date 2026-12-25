@@ -921,6 +921,7 @@ async fn spawn_one(
         hooks: Arc::new(crate::hooks::HookRegistry::default()),
         purpose: crate::provider::RequestPurpose::Subagent,
         steer: None,
+        volatile: Vec::new(),
     };
     let mut cfg = agent_cfg;
     cfg.max_turns = SUBAGENT_MAX_TURNS;

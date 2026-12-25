@@ -102,6 +102,7 @@ pub async fn run_ndjson(
             hooks: agent_hooks.clone(),
             purpose: crate::provider::RequestPurpose::MainTurn,
             steer: Some(agent_steer.clone()),
+            volatile: Vec::new(),
         };
 
         let tools = crate::agent::build_tools(

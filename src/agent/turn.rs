@@ -16,9 +16,9 @@ use futures::stream::FuturesOrdered;
 use crate::config::AgentConfig;
 use crate::hooks::{HookDecision, HookEvent, HookRegistry};
 use crate::provider::{
-    Block, BlockAssembler, ChatRequest, FinishReason, LlmProvider, RequestMeta, RequestPurpose,
-    Role, StreamChunk, ThinkingConfig, ToolCall, ToolResultContent, ToolSpec, Usage, WireMessage,
-    WireRequest,
+    Block, BlockAssembler, CacheMarker, ChatRequest, FinishReason, LlmProvider, RequestMeta,
+    RequestPurpose, Role, StreamChunk, ThinkingConfig, ToolCall, ToolResultContent, ToolSpec,
+    Usage, WireMessage, WireRequest,
 };
 use crate::registry::{Capability, ModelInfo, ReasoningEffort};
 use crate::tools::{
@@ -107,6 +107,11 @@ pub struct RunOptions {
     pub purpose: RequestPurpose,
     /// 一轮进行中用户补充的话（插话）。`None` = 不接收。
     pub steer: Option<std::sync::Arc<dyn Steer>>,
+    /// 每轮现算、不写进历史的易变上下文（助理现状、工作流尾巴等）。
+    ///
+    /// 作为一条临时 user 消息排在缓存断点之后：它们每轮都会变，但不在任何缓存
+    /// 前缀里，不会把整段历史冲掉。
+    pub volatile: Vec<String>,
 }
 
 /// 插话来源：一轮**进行中**用户又说了话，不等这一轮结束，在**下一次请求**里就带给模型。
@@ -148,11 +153,16 @@ pub async fn run_turn(
     cancel: &CancelToken,
 ) -> crate::Result<(TurnOutcome, Usage)> {
     // 仅支持工具的模型才下发；循环内保持稳定（cache 友好）。
-    let tool_specs: Vec<ToolSpec> = if model.supports(&Capability::Tools) {
+    let mut tool_specs: Vec<ToolSpec> = if model.supports(&Capability::Tools) {
         tools.specs()
     } else {
         Vec::new()
     };
+    // 工具声明整段缓存：断点打在最后一个工具上，配合 system 与历史末尾共三处断点
+    // （Anthropic 上限 4 个）。工具表在一轮内不变，缓存命中后不再重复写入。
+    if let Some(last) = tool_specs.last_mut() {
+        last.cache = Some(cache_marker());
+    }
 
     let mut total_usage = Usage::default();
 
@@ -246,15 +256,27 @@ pub async fn run_turn(
             }
         }
 
-        // 构建请求：clone 历史 + 注入 todo 复诵（推到最近注意力区，不进 append-only 历史）。
+        // 构建请求：历史原样 + 临时尾巴（待办复诵 + 宿主给的易变上下文）。
+        //
+        // 缓存断点打在**历史最后一条消息**上，临时尾巴排在断点之后：它们每轮都会变，
+        // 但不在任何缓存前缀里，不会把整段历史冲掉。反过来把断点落在尾巴上，每次
+        // 请求的前缀都对不上，整段上下文会重写成 cache_creation —— 费用会翻着涨。
         let mut messages = thread.messages.clone();
+        if let Some(last) = messages.last_mut() {
+            mark_message_cache(last, cache_marker());
+        }
+        let mut tail: Vec<String> = Vec::new();
         if !thread.todos.is_empty() {
-            messages.push(WireMessage::user_text(render_todos(&thread.todos)));
+            tail.push(render_todos(&thread.todos));
+        }
+        tail.extend(run_opts.volatile.iter().cloned());
+        if !tail.is_empty() {
+            messages.push(WireMessage::user_text(tail.join("\n\n")));
         }
 
         let mut wire = WireRequest::new(model.api_name.clone());
         wire.stream = true;
-        wire.system = run_opts.system.iter().map(Block::text).collect();
+        wire.system = cached_system(&run_opts.system, cache_marker());
         wire.messages = messages;
         wire.tools = tool_specs.clone();
         wire.max_tokens = agent_cfg.max_output_tokens;
@@ -840,6 +862,44 @@ fn emit_usage(ui: &mut dyn UiSink, usage: &Usage, model: &ModelInfo) {
     });
 }
 
+/// 请求的缓存断点档位。5 分钟档是 Anthropic 的默认档（1.25× 输入价）；1 小时档单价
+/// 是 2× 输入价，由宿主按需决定是否值得，这里先用便宜的默认档。
+fn cache_marker() -> CacheMarker {
+    CacheMarker::ephemeral_5m()
+}
+
+/// system 分段 → 块列表，最后一个分段打缓存断点。
+fn cached_system(segments: &[String], marker: CacheMarker) -> Vec<Block> {
+    let mut blocks = Vec::with_capacity(segments.len());
+    let last = segments.len().saturating_sub(1);
+    for (i, seg) in segments.iter().enumerate() {
+        blocks.push(if i == last {
+            Block::text_cached(seg.clone(), marker)
+        } else {
+            Block::text(seg.clone())
+        });
+    }
+    blocks
+}
+
+/// 在一条消息的最后一个可缓存块上打缓存断点。
+///
+/// Anthropic 只接受 text / image / tool_use / tool_result 上的 `cache_control`，
+/// 思考块不能打，所以从后往前找第一个能打的；整条消息都没有可打的块就跳过。
+fn mark_message_cache(msg: &mut WireMessage, marker: CacheMarker) {
+    for block in msg.content.iter_mut().rev() {
+        let slot = match block {
+            Block::Text { cache, .. } => cache,
+            Block::Image { cache, .. } => cache,
+            Block::ToolUse { cache, .. } => cache,
+            Block::ToolResult { cache, .. } => cache,
+            _ => continue,
+        };
+        *slot = Some(marker);
+        return;
+    }
+}
+
 /// 渲染 todo 列表为复诵文本（注入 context 末尾，推到最近注意力区）。
 fn render_todos(todos: &[TodoItem]) -> String {
     let mut out = String::from("当前待办（持续推进，完成即更新状态）：\n");
@@ -1204,6 +1264,7 @@ mod tests {
             hooks: Arc::new(HookRegistry::default()),
             purpose: RequestPurpose::MainTurn,
             steer: None,
+            volatile: Vec::new(),
         }
     }
 
@@ -1270,6 +1331,59 @@ mod tests {
         // 进了历史：落盘、续接都在。
         assert_eq!(thread.messages[3].concat_text(), "顺便把测试也跑一下");
         assert!(inbox.take().is_empty(), "取走即消费");
+    }
+
+    /// 缓存断点必须落在稳定前缀上：system 末段、最后一个工具、历史最后一条消息。
+    /// 每轮会变的待办复诵 / 宿主易变上下文排在断点之后，不能进缓存前缀。
+    #[tokio::test]
+    async fn cache_breakpoints_land_on_stable_prefix_not_on_ephemeral_tail() {
+        let mut tools = ToolRegistry::empty();
+        tools.push(Arc::new(Says(Arc::new(Inbox::default()), "x")));
+        let provider = Scripted::new(vec![say("好")]);
+        let mut o = opts();
+        o.system = vec!["人设".into(), "运行环境".into()];
+        o.volatile = vec!["现状：1 张工单".into()];
+        let mut thread = crate::agent::Thread::new("问一下");
+        thread.todos = vec![TodoItem {
+            content: "做 A".into(),
+            status: TodoStatus::Pending,
+            active_form: "正在做 A".into(),
+        }];
+        let mut sink = VecSink::default();
+        run_turn(
+            &mut thread,
+            &provider,
+            &model(100_000),
+            &AgentConfig::default(),
+            &o,
+            &tools,
+            &mut sink,
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let reqs = provider.requests.lock().unwrap();
+        let req = &reqs[0];
+        assert!(matches!(&req.system[0], Block::Text { cache: None, .. }));
+        assert!(matches!(&req.system[1], Block::Text { cache: Some(_), .. }));
+        assert!(req.tools.last().unwrap().cache.is_some());
+
+        assert_eq!(req.messages.len(), 2, "历史 + 一条临时尾巴");
+        assert!(
+            matches!(
+                req.messages[0].content.last().unwrap(),
+                Block::Text { cache: Some(_), .. }
+            ),
+            "断点要打在历史最后一条消息上"
+        );
+        let tail = req.messages[1].concat_text();
+        assert!(tail.contains("当前待办"), "{tail}");
+        assert!(tail.contains("现状：1 张工单"), "{tail}");
+        assert!(
+            matches!(&req.messages[1].content[0], Block::Text { cache: None, .. }),
+            "临时尾巴不能带缓存断点"
+        );
     }
 
     /// 记下执行时看到的调用编号；可选地在执行时按下取消。
