@@ -271,6 +271,21 @@ impl Tool for PlatformBash {
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "要执行的命令" },
+                "description": {
+                    "type": "string",
+                    "description": "用主动语态、清楚简洁地说明这条命令在做什么（给用户看）。\
+                                    不要用「复杂」「风险」这类词，直接说它做什么。\n\n\
+                                    用平实的话说：不要复述命令的文本、参数或文件路径 —— 用户看的\
+                                    往往是这段说明，而不是命令本身。\n\n\
+                                    简单命令（git、npm、标准 CLI 工具）简短即可（5-10 个字）：\n\
+                                    - ls → 「列出当前目录下的文件」\n\
+                                    - git status → 「查看工作区状态」\n\
+                                    - npm install → 「安装项目依赖」\n\n\
+                                    一眼看不出意图的命令（管道、冷门参数等）多交代一点：\n\
+                                    - find . -name \"*.tmp\" -exec rm {} \\; → 「递归查找并删除所有 .tmp 文件」\n\
+                                    - git reset --hard origin/main → 「丢弃本地改动，与远端 main 对齐」\n\
+                                    - curl -s url | jq '.data[]' → 「请求 URL，提取 data 数组的元素」"
+                },
                 "timeout_secs": { "type": "integer", "description": timeout_hint },
                 "run_in_background": {
                     "type": "boolean",
@@ -279,7 +294,7 @@ impl Tool for PlatformBash {
                                     中途想看输出用 bash_output，要提前结束用 kill_shell。"
                 }
             },
-            "required": ["command"]
+            "required": ["command", "description"]
         })
     }
 
@@ -1011,6 +1026,23 @@ mod tests {
             r.content
         );
         assert_eq!(shells.running_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `description` 是必填参数：模型得用一句话说清这条命令在干什么，界面拿它当标题。
+    #[test]
+    fn the_schema_requires_a_command_description() {
+        let dir = std::env::temp_dir().join(format!("carter-schema-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bash = PlatformBash::new(ShellCwd::new(dir.clone()), CancelToken::new(), None, "t");
+        let params = bash.parameters();
+        assert_eq!(params["properties"]["description"]["type"], "string");
+        let required = params["required"].as_array().unwrap();
+        assert!(required.contains(&serde_json::json!("description")));
+        let hint = params["properties"]["description"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(hint.contains("列出当前目录下的文件"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
